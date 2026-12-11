@@ -300,6 +300,35 @@ class TestFullScreenDownscale:
         assert _png_size(image) == (1200, 800)
         assert "downscaled" not in cap.note
 
+    @pytest.mark.parametrize("max_dim, size, sent", [
+        (1456, (1800, 1100), (1456, 890)),  # downscaled, and the PNG of the capped frame is still too big
+        (None, (1400, 1000), (1400, 1000)),  # pixel cap disabled: bytes alone must still fit
+    ])
+    def test_busy_frame_fits_the_provider_image_limit(self, monkeypatch, max_dim, size, sent):
+        """A pixel cap does not bound bytes: a busy frame's PNG can pass the provider's 5 MB per-image
+        limit at any size, and Anthropic rejects the request (\"Image base64 size (6.3MB) exceeds API
+        limit (5MB)\"). What leaves the capture must fit, at the size whose coordinates the note names."""
+        import os
+        from io import BytesIO
+
+        from PIL import Image
+
+        from agent.conversation_compression_image_shrink import _IMAGE_SHRINK_TARGET_BYTES
+
+        out = BytesIO()
+        Image.frombytes("RGB", size, os.urandom(size[0] * size[1] * 3)).save(out, format="PNG")
+        frame = base64.b64encode(out.getvalue()).decode("ascii")
+        assert len(frame) > 5 * 1024 * 1024, "precondition: the native frame is over the provider limit"
+
+        cap = self._capture(frame, max_dim, monkeypatch)
+
+        assert len(cap.png_b64) <= _IMAGE_SHRINK_TARGET_BYTES < 5 * 1024 * 1024
+        assert cap.image_mime_type == "image/jpeg"
+        assert _png_size(cap.png_b64) == sent == (cap.width, cap.height), (
+            "the byte fallback must not change the pixel size the coordinate note describes")
+        assert cap.png_bytes_len == len(base64.b64decode(cap.png_b64))
+        assert ("downscaled from" in cap.note) == (sent != size)
+
     def test_undecodable_frame_is_shipped_as_is(self, monkeypatch):
         cap = self._capture("not-a-png-at-all", 256, monkeypatch)
 
