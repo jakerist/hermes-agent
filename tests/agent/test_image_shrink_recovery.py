@@ -21,6 +21,8 @@ import base64
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 
 from agent.turn_recovery import _image_error_max_dimension
 from agent.error_classifier import FailoverReason, classify_api_error
@@ -34,6 +36,14 @@ class _FakeApiError(Exception):
         self.status_code = status_code
         self.body = body or {"error": {"message": message}}
         self.response = None  # required by some code paths
+
+
+class _ClaudeCodeError(RuntimeError):
+    """Stand-in for the DirectSDK plugin's ``ClaudeAPIError``: a RuntimeError whose status may be None."""
+
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 # ─── Classifier ──────────────────────────────────────────────────────────────
@@ -96,6 +106,49 @@ class TestImageTooLargeClassification:
         result = classify_api_error(err, provider="openai-codex", model="gpt-5.6-sol")
         assert result.reason == FailoverReason.image_too_large
         assert result.retryable is True
+
+    # Claude Code's own refusals on the Claude subscription DirectSDK route, verbatim from a live
+    # errors.log (#133596). It raises them with no status, or a 400 once it maps the native code.
+    _CLAUDE_CODE_SINGLE = (
+        "Native API error: Image base64 size (6.3MB) exceeds API limit (5MB). "
+        "Please resize the image before sending."
+    )
+    _CLAUDE_CODE_PLURAL = (
+        "Native API error: 3 images exceed the API limit (5MB): Image 1: 6.4MB, Image 2: 6.1MB, "
+        "Image 3: 5.3MB. Please resize these images before sending."
+    )
+
+    @pytest.mark.parametrize("status_code", [None, 400])
+    @pytest.mark.parametrize("message", [_CLAUDE_CODE_SINGLE, _CLAUDE_CODE_PLURAL], ids=["single", "plural"])
+    def test_claude_code_image_size_refusal(self, message, status_code):
+        """Both wordings used to land on unknown (no status) or format_error (400), so the identical
+        oversized history was re-sent on every call and the shrink recovery never ran."""
+        result = classify_api_error(
+            _ClaudeCodeError(message, status_code),
+            provider="claude-subscription-directsdk-experimental", model="claude-opus-4-8",
+        )
+        assert result.reason == FailoverReason.image_too_large
+        assert result.retryable is True
+
+    def test_claude_code_plural_refusal_shrinks_every_history_image(self, monkeypatch):
+        """The plural refusal names images across the whole replayed history (user turn and tool
+        results), and the recovery it now reaches re-encodes every one of them in the outgoing copy."""
+        err = _ClaudeCodeError(self._CLAUDE_CODE_PLURAL)
+        assert classify_api_error(err, provider="custom", model="x").reason == FailoverReason.image_too_large
+
+        shrunk = "data:image/jpeg;base64," + "C" * 500
+        monkeypatch.setattr("tools.vision_tools._resize_image_for_vision", lambda *a, **kw: shrunk, raising=False)
+        parts = [{"type": "image_url", "image_url": {"url": _big_png_data_url(kb)}} for kb in (4900, 4700, 4100)]
+        msgs = [
+            {"role": "user", "content": [{"type": "text", "text": "what's on screen?"}, parts[0]]},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function"}]},
+            {"role": "tool", "tool_call_id": "c1", "content": [parts[1]]},
+            {"role": "tool", "tool_call_id": "c2", "content": [parts[2]]},
+        ]
+        assert _make_agent()._try_shrink_image_parts_in_messages(msgs) is True
+        assert [msgs[0]["content"][1], msgs[2]["content"][0], msgs[3]["content"][0]] == [
+            {"type": "image_url", "image_url": {"url": shrunk}}
+        ] * 3
 
     def test_unrelated_400_still_not_image_too_large(self):
         """The new "media" patterns must not widen into ordinary 400s."""

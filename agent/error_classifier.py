@@ -265,10 +265,14 @@ def _is_byte_size_limit_message(error_msg: str) -> bool:
 # maximum allowed (M, from `StreamReadConstraints.getMaxStringLength()`)"). Only an inline
 # image reaches those sizes, so shrinking is the recovery; the method-scoped Jackson token
 # is used because the bare class name also appears when Jackson caps a *token* length.
+# Claude Code (Claude subscription DirectSDK) refuses oversized images locally, status-less or as a
+# 400, in two wordings none of the above match (#133596): "Image base64 size (6.3MB) exceeds API
+# limit (5MB)" for one image and "3 images exceed the API limit (5MB): Image 1: 6.4MB, ..." for several.
 _IMAGE_TOO_LARGE_PATTERNS = (
     "image exceeds", "image too large", "image_too_large", "image size exceeds", "image dimensions exceed",
     "dimensions exceed max allowed size", "max allowed size: 8000", "media exceeds", "media too large",
     "patches after processing", "make sure your payload is below", "streamreadconstraints.getmaxstringlength",
+    "image base64 size", "images exceed the api limit",
 )
 
 # Undecodable image bytes → strip-and-retry, never shrink. xAI wordings
