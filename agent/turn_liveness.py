@@ -174,21 +174,40 @@ class TurnLivenessWatchdog:
             lines = ["## All thread stacks at turn stall (watchdog dump)"]
             by_ident = {t.ident: t for t in threading.enumerate() if t.ident}
             turn_ident = getattr(self._agent, "_execution_thread_id", None)
-            dumped = 0
+            # Repeated waiters can crowd out the turn or a lone lock holder. Prefer the turn,
+            # then rarer stacks. These caps bound the log, not the cost of formatting every
+            # thread's stack before grouping it, which can be noticeable in large processes.
+            max_stacks, max_labels = 40, 12
+            groups: dict[tuple[str, ...], list[int]] = {}
             for ident, frame in frames.items():
-                if dumped >= 40:
-                    lines.append(f"  <{len(frames) - dumped} more threads omitted>")
-                    break
-                dumped += 1
-                thread = by_ident.get(ident)
-                name = thread.name if thread is not None else "?"
-                marker = " <- turn thread" if ident == turn_ident else ""
-                lines.append(f"### thread {name} tid={ident}{marker}")
-                lines.extend(
-                    f"  {sub}"
+                stack = tuple(
+                    sub
                     for frame_line in traceback.format_stack(frame)
                     for sub in frame_line.rstrip().split("\n")
                 )
+                groups.setdefault(stack, []).append(ident)
+
+            ordered = sorted(groups.items(), key=lambda item: (turn_ident not in item[1], len(item[1])))
+            for stack, idents in ordered[:max_stacks]:
+                # Keep the turn marker visible even when the group has more labels than fit.
+                labels = []
+                for ident in sorted(idents, key=lambda tid: tid != turn_ident)[:max_labels]:
+                    thread = by_ident.get(ident)
+                    name = thread.name if thread is not None else "?"
+                    marker = " <- turn thread" if ident == turn_ident else ""
+                    labels.append(f"{name} tid={ident}{marker}")
+                if len(idents) == 1:
+                    lines.append(f"### thread {labels[0]}")
+                else:
+                    hidden = len(idents) - len(labels)
+                    more = f" (+{hidden} more)" if hidden else ""
+                    lines.append(f"### {len(idents)} threads share this stack: {', '.join(labels)}{more}")
+                lines.extend(f"  {sub}" for sub in stack)
+
+            omitted = ordered[max_stacks:]
+            if omitted:
+                left = sum(len(rest) for _, rest in omitted)
+                lines.append(f"  <{left} more threads in {len(omitted)} more distinct stacks omitted>")
             logger.error("\n".join(lines))
         except Exception:
             logger.debug("watchdog stack dump failed", exc_info=True)

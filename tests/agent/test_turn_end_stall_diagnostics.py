@@ -21,9 +21,13 @@ Two guarantees keep the next occurrence diagnosable:
 from __future__ import annotations
 
 import logging
+import sys
 import threading
+import traceback
+from types import SimpleNamespace
 
 from agent.turn_finalizer import finalize_turn
+from agent.turn_liveness import TurnLivenessWatchdog
 
 
 class _StubBudget:
@@ -228,3 +232,58 @@ def test_watchdog_dump_the_turn_thread_stack_when_it_fires(caplog):
         turn_liveness.ActivitySnapshot(generation=1, activity_ts=None, idle_seconds=620.0)
     )
     assert len(caplog.records) == records_before
+
+
+def _watchdog_for_dump(turn_ident=None):
+    return TurnLivenessWatchdog(
+        SimpleNamespace(_execution_thread_id=turn_ident), session_id="stalled-session",
+        timeout_s=600, poll_s=15, stop_event=threading.Event(), activity_lock=threading.Lock(),
+        is_turn_active=lambda: True, commit_abort=lambda snapshot, message: True,
+        deactivate_turn=lambda: None,
+    )
+
+
+def _dump_snapshot(monkeypatch, caplog, frames, turn_ident=None):
+    # Control enumeration order without racing the scheduler or starting dozens of threads.
+    watchdog = _watchdog_for_dump(turn_ident)
+    with monkeypatch.context() as patch, caplog.at_level(logging.ERROR, logger="agent.turn_liveness"):
+        patch.setattr(sys, "_current_frames", lambda: frames)
+        patch.setattr(traceback, "format_stack", lambda frame: [frame, "common leaf\n"])
+        watchdog._dump_turn_thread_stack()
+    (dump,) = [r.getMessage() for r in caplog.records if "All thread stacks at turn stall" in r.getMessage()]
+    return dump.splitlines()
+
+
+def test_repeated_waiters_do_not_hide_a_rare_stack(monkeypatch, caplog):
+    frames = dict.fromkeys(range(91), "waiting for lock")
+    frames[45] = "inside critical section"
+    lines = _dump_snapshot(monkeypatch, caplog, frames)
+    assert lines[1].startswith("### thread ") and lines[1].endswith("tid=45")
+    assert lines[2:4] == ["  inside critical section", "  common leaf"]
+    assert lines[4].startswith("### 90 threads share this stack:")
+    assert lines[4].count("tid=") == 12 and lines[4].endswith("(+78 more)")
+    assert lines[5:] == ["  waiting for lock", "  common leaf"]
+
+
+def test_turn_precedes_rare_stacks_and_survives_both_caps(monkeypatch, caplog):
+    frames = {i: f"unique {i}" for i in range(42)}
+    frames.update(dict.fromkeys(range(42, 62), "turn and waiters"))
+    frames.update(dict.fromkeys(range(62, 65), "other waiters"))
+    lines = _dump_snapshot(monkeypatch, caplog, frames, turn_ident=61)
+    assert lines[1].startswith("### 20 threads share this stack:")
+    assert lines[1].split(",")[0].endswith("tid=61 <- turn thread")
+    assert lines[1].count("tid=") == 12 and lines[1].endswith("(+8 more)")
+    assert lines[2] == "  turn and waiters"
+    assert sum(line.startswith("### ") for line in lines) == 40
+    assert lines[-1] == "  <6 more threads in 4 more distinct stacks omitted>"
+
+
+def test_stack_capture_failure_does_not_interrupt_the_watchdog(monkeypatch, caplog):
+    def unavailable():
+        raise RuntimeError("stack capture unavailable")
+
+    watchdog = _watchdog_for_dump()
+    with monkeypatch.context() as patch, caplog.at_level(logging.DEBUG, logger="agent.turn_liveness"):
+        patch.setattr(sys, "_current_frames", unavailable)
+        watchdog._dump_turn_thread_stack()
+    assert "watchdog stack dump failed" in caplog.messages
